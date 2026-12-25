@@ -8,11 +8,17 @@
 #include <iostream>
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
+#include "hardware/watchdog.h"
 #include "rc-switch-pico/radio-switch.h"
 #include "TCPComm.cpp"
 
 
 using namespace std;
+
+const uint32_t WIFI_CONNECT_TIMEOUT_MS = 30000;
+const uint32_t WIFI_REBOOT_AFTER_MS = 5 * 60 * 1000; // reboot if Wi-Fi can't be recovered
+const uint32_t LINK_CHECK_INTERVAL_US = 1000 * 1000;
+const int MAX_SEND_FAILURES = 3; // consecutive failures before forcing a Wi-Fi reconnection
 
 
 void receive() {
@@ -34,33 +40,72 @@ void receive() {
     }
 }
 
-bool wifiInit() {
-    if (cyw43_arch_init()) {
-        string err = "Wifi Initialization Failed";
-        cout << err << endl;
+// Must only succeed once: the driver can't be initialized twice
+void wifiInit() {
+    while (cyw43_arch_init()) {
+        printf("Wifi Initialization Failed\n");
         sleep_ms(1000);
-        return false;
     }
     cyw43_arch_enable_sta_mode();
-    printf("Connecting to Wi-Fi...\n");
-    if (cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK, 30000)) {
-        cout << "Connection Failed" << endl;
-        return false;
+}
+
+bool wifiIsUp() {
+    return cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_UP;
+}
+
+// The driver never rejoins the network by itself after losing the link.
+// Returns once connected, or reboots the board if that takes too long.
+void wifiConnect() {
+    absolute_time_t rebootTime = make_timeout_time_ms(WIFI_REBOOT_AFTER_MS);
+    while (true) {
+        printf("Connecting to Wi-Fi...\n");
+        cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA); // drop any stale association
+        sleep_ms(1000);
+        int err = cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK, WIFI_CONNECT_TIMEOUT_MS);
+        if (err == 0) {
+            printf("Connected\n");
+            return;
+        }
+        printf("Connection Failed %d\n", err);
+        if (time_reached(rebootTime)) {
+            printf("Wi-Fi not recovered, rebooting\n");
+            watchdog_reboot(0, 0, 100);
+            while (true) {
+                tight_loop_contents();
+            }
+        }
     }
-    cout << "Connected" << endl;
-    return true;
+}
+
+bool sendCode(unsigned int code) {
+    TCPComm tcp;
+    return tcp.open() && tcp.sendMessage(to_string(code) + "//code//eom");
 }
 
 int main() {
     stdio_init_all();
-    while (!wifiInit());
+    wifiInit();
+    wifiConnect();
     multicore_launch_core1(receive);
+    int sendFailures = 0;
     while (true) {
-        unsigned int g = multicore_fifo_pop_blocking();
-        cout << g << endl;
-        TCPComm tcp;
-        string message = to_string(g) + "//code//eom";
-        tcp.sendMessage(message);
-        tcp.close();
+        if (!wifiIsUp()) {
+            printf("Wi-Fi link lost\n");
+            wifiConnect();
+            sendFailures = 0;
+        }
+        uint32_t code;
+        if (!multicore_fifo_pop_timeout_us(LINK_CHECK_INTERVAL_US, &code)) {
+            continue; // nothing received, check the link again
+        }
+        cout << code << endl;
+        if (sendCode(code)) {
+            sendFailures = 0;
+        } else if (++sendFailures >= MAX_SEND_FAILURES) {
+            // The link can look up while no traffic goes through
+            printf("Too many send failures, reconnecting Wi-Fi\n");
+            wifiConnect();
+            sendFailures = 0;
+        }
     }
 }
