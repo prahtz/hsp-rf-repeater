@@ -8,6 +8,7 @@
 #include <iostream>
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
+#include "pico/util/queue.h"
 #include "hardware/watchdog.h"
 #include "rc-switch-pico/radio-switch.h"
 #include "TCPComm.cpp"
@@ -18,8 +19,17 @@ using namespace std;
 
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000; // per network
 const uint32_t WIFI_REBOOT_AFTER_MS = 5 * 60 * 1000; // reboot if Wi-Fi can't be recovered
-const uint32_t LINK_CHECK_INTERVAL_US = 1000 * 1000;
 const int MAX_SEND_FAILURES = 3; // consecutive failures before forcing a Wi-Fi reconnection
+const uint32_t SEND_RETRY_DELAY_MS = 1000;
+const int64_t CODE_MAX_AGE_US = 2 * 60 * 1000 * 1000; // older codes are dropped instead of sent late
+const uint CODE_QUEUE_SIZE = 64; // sensors send about 9 copies of a code each time
+
+struct ReceivedCode {
+    unsigned int code;
+    absolute_time_t time;
+};
+
+queue_t codeQueue; // filled by core 1, emptied by core 0
 
 
 void receive() {
@@ -31,11 +41,12 @@ void receive() {
     gpio_disable_pulls(RADIO_RECEIVER_PIN);
     while (true) {
         if (rcSwitch.available()) {
-            unsigned int code = rcSwitch.getReceivedValue();
-            std::cout << "VALUE RECEIVED: " << code << std::endl;
+            ReceivedCode received = {(unsigned int)rcSwitch.getReceivedValue(), get_absolute_time()};
             rcSwitch.resetAvailable();
-            multicore_fifo_push_blocking(code);
-            
+            printf("VALUE RECEIVED: %u\n", received.code);
+            if (!queue_try_add(&codeQueue, &received)) {
+                printf("Queue full, code dropped: %u\n", received.code);
+            }
         }
         sleep_ms(10);
     }
@@ -100,28 +111,42 @@ bool sendCode(unsigned int code) {
 
 int main() {
     stdio_init_all();
+    queue_init(&codeQueue, sizeof(ReceivedCode), CODE_QUEUE_SIZE);
+    multicore_launch_core1(receive); // codes received while connecting wait in the queue
     wifiInit();
     wifiConnect();
-    multicore_launch_core1(receive);
     int sendFailures = 0;
+    bool pending = false; // current is still to be confirmed by the server
+    ReceivedCode current;
     while (true) {
         if (!wifiIsUp()) {
             printf("Wi-Fi link lost\n");
             wifiConnect();
             sendFailures = 0;
         }
-        uint32_t code;
-        if (!multicore_fifo_pop_timeout_us(LINK_CHECK_INTERVAL_US, &code)) {
-            continue; // nothing received, check the link again
+        if (!pending) {
+            pending = queue_try_remove(&codeQueue, &current);
         }
-        cout << code << endl;
-        if (sendCode(code)) {
+        if (!pending) {
+            sleep_ms(10);
+            continue;
+        }
+        if (absolute_time_diff_us(current.time, get_absolute_time()) > CODE_MAX_AGE_US) {
+            printf("Code too old, dropped: %u\n", current.code);
+            pending = false;
+            continue;
+        }
+        if (sendCode(current.code)) {
+            printf("Sent: %u\n", current.code);
+            pending = false;
             sendFailures = 0;
         } else if (++sendFailures >= MAX_SEND_FAILURES) {
             // The link can look up while no traffic goes through
             printf("Too many send failures, reconnecting Wi-Fi\n");
             wifiConnect();
             sendFailures = 0;
+        } else {
+            sleep_ms(SEND_RETRY_DELAY_MS);
         }
     }
 }
