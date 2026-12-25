@@ -12,6 +12,10 @@ set(PICO_CXX_ENABLE_EXCEPTIONS 1)
 # Initialize the SDK
 pico_sdk_init()
 
+if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/wifi_networks.h)
+    message(FATAL_ERROR "wifi_networks.h not found: copy wifi_networks.example.h to wifi_networks.h and fill in your networks")
+endif()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY bin)
 add_executable(main
         Main.cpp
@@ -26,15 +30,13 @@ add_compile_options(-Wall
 -Wno-maybe-uninitialized
 )
 target_compile_definitions(main PRIVATE
-    WIFI_SSID=\"${WIFI_SSID}\"
-    WIFI_PASSWORD=\"${WIFI_PASSWORD}\"
     TCP_SERVER_IP=\"${TCP_SERVER_IP}\"
     TCP_PORT=\"${TCP_PORT}\"
 )
 target_include_directories(main PRIVATE ${CMAKE_CURRENT_LIST_DIR} )
 
 # Pull in our pico_stdlib which pulls in commonly used features
-target_link_libraries(main pico_stdlib pico_cyw43_arch_lwip_threadsafe_background pico_multicore)
+target_link_libraries(main pico_stdlib pico_cyw43_arch_lwip_threadsafe_background pico_multicore hardware_watchdog)
 
 # enable usb output, disable uart output
 pico_enable_stdio_usb(main 1)
