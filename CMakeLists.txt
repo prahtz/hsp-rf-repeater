@@ -12,6 +12,10 @@ set(PICO_CXX_ENABLE_EXCEPTIONS 1)
 # Initialize the SDK
 pico_sdk_init()
 
+if (NOT EXISTS ${CMAKE_CURRENT_LIST_DIR}/wifi_networks.h)
+    message(FATAL_ERROR "wifi_networks.h not found: copy wifi_networks.example.h to wifi_networks.h and fill in your networks")
+endif()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY bin)
 add_executable(main
         Main.cpp
@@ -26,8 +30,6 @@ add_compile_options(-Wall
 -Wno-maybe-uninitialized
 )
 target_compile_definitions(main PRIVATE
-    WIFI_SSID=\"${WIFI_SSID}\"
-    WIFI_PASSWORD=\"${WIFI_PASSWORD}\"
     TCP_SERVER_IP=\"${TCP_SERVER_IP}\"
     TCP_PORT=\"${TCP_PORT}\"
 )

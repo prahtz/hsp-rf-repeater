@@ -23,3 +23,5 @@ rc-switch-pico/
 picotool/
 
 build/
+.env
+wifi_networks.h
